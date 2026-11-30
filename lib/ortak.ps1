@@ -175,7 +175,7 @@ function Read-UpdateNotice {
 function Write-AtomicText {
     <#
     .SYNOPSIS
-        Dosyayı önce geçici adla yazıp yeniden adlandırır; okuyan taraf yarım dosya görmez.
+        Dosyayı benzersiz geçici dosyaya yazar ve Mutex kilidiyle güvenli biçimde değiştirir.
     #>
     [CmdletBinding()]
     param(
@@ -183,12 +183,74 @@ function Write-AtomicText {
         [Parameter(Mandatory = $true)][string]$Text
     )
 
-    $temporaryPath = "$Path.tmp"
-    [System.IO.File]::WriteAllText($temporaryPath, $Text, [System.Text.UTF8Encoding]::new($false))
-    # Neden: -WhatIf çalıştırmalarında bile durum/iletişim dosyaları yazılmalı; yalnızca program dosyaları simüle edilir.
-    Move-Item -LiteralPath $temporaryPath -Destination $Path -Force -ErrorAction Stop -WhatIf:$false
-}
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $hashAlgorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($fullPath.ToLowerInvariant())
+        $hashBytes = $hashAlgorithm.ComputeHash($pathBytes)
+        $mutexSuffix = ([BitConverter]::ToString($hashBytes)).Replace('-', '')
+    }
+    finally {
+        $hashAlgorithm.Dispose()
+    }
+    $mutexName = "Local\MFT-Write-$mutexSuffix"
+    $mutex = $null
+    $lockTaken = $false
+    $temporaryPath = $null
+    $backupPath = $null
 
+    try {
+        $mutex = [System.Threading.Mutex]::new($false, $mutexName)
+
+        try {
+            $lockTaken = $mutex.WaitOne([TimeSpan]::FromSeconds(5))
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            $lockTaken = $true
+        }
+
+        if (-not $lockTaken) {
+            throw "Dosya yazma kilidi alınamadı: $fullPath"
+        }
+
+        $directory = [System.IO.Path]::GetDirectoryName($fullPath)
+        $fileName = [System.IO.Path]::GetFileName($fullPath)
+        $uniqueId = [guid]::NewGuid().ToString('N')
+
+        $temporaryPath = Join-Path $directory ".$fileName.$uniqueId.tmp"
+        $backupPath = Join-Path $directory ".$fileName.$uniqueId.bak"
+
+        [System.IO.File]::WriteAllText(
+            $temporaryPath,
+            $Text,
+            [System.Text.UTF8Encoding]::new($false)
+        )
+
+        if ([System.IO.File]::Exists($fullPath)) {
+            [System.IO.File]::Replace($temporaryPath, $fullPath, $backupPath)
+        }
+        else {
+            [System.IO.File]::Move($temporaryPath, $fullPath)
+        }
+    }
+    finally {
+        if ($temporaryPath -and [System.IO.File]::Exists($temporaryPath)) {
+            [System.IO.File]::Delete($temporaryPath)
+        }
+
+        if ($backupPath -and [System.IO.File]::Exists($backupPath)) {
+            [System.IO.File]::Delete($backupPath)
+        }
+
+        if ($lockTaken -and $null -ne $mutex) {
+            $mutex.ReleaseMutex()
+        }
+
+        if ($null -ne $mutex) {
+            $mutex.Dispose()
+        }
+    }
+}
 function Send-PanelCommand {
     <#
     .SYNOPSIS
