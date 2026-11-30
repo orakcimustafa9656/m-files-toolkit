@@ -1,0 +1,12 @@
+﻿M-FILES Toolkit v1.5.2
+Tarih: 30.11.2026
+
+[İYİLEŞTİRMELER]
+- Dosya yazma işlemi daha güvenli hale getirildi.
+- Eşzamanlı dosya yazma işlemlerinde çakışmaları önlemek için Mutex kilitleme mekanizması eklendi.
+- Geçici dosya adları benzersiz hale getirildi.
+- Dosya değiştirme işlemi atomik yazma yöntemiyle iyileştirildi.
+
+[GENEL]
+- Panel durum dosyalarının güncellenmesi daha kararlı hale getirildi.
+- OneDrive gibi senkronizasyon klasörlerinde dosya yazma güvenilirliği artırıldı.
