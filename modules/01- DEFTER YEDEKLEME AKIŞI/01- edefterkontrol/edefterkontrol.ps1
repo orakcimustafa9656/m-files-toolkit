@@ -27,7 +27,10 @@ $script:EkRootConfigPath = Join-Path (Get-MFTModuleDataPath -ModuleId 'edefterko
 $script:EkFirmaPath      = Join-Path (Get-MFTModuleDataPath -ModuleId 'edefterkontrol' -Category Config) 'edefterkontrol_firmalar.json'
 $script:EkReportDir      = Get-MFTModuleDataPath -ModuleId 'edefterkontrol' -Category Reports
 $script:EkFirmaMap       = @{}
-$script:EkFirmaPasif     = @{}   # VKN -> $true: pasif (kapanmış / muhasebeci değişmiş) firma
+$script:EkFirmaPasif     = @{}
+$script:EkFirmaKayitlari = @{}   # VKN -> özgün JSON müşteri kaydı; bilinmeyen alanlar korunur
+$script:EkFirmaBackupCreated = $false
+$script:EkFirmaLoadError = $false
 $script:EkWidthOverride  = 0     # yalnızca test için: konsol genişliğini zorla
 $script:EkNoName        = '(adı tanımsız)'   # Firma listesinde adı olmayan müşteri için gösterilir
 
@@ -84,6 +87,8 @@ function Get-EkMonthFilterText {
 function Load-EkFirmaMap {
   $map = @{}
   $pasif = @{}
+  $kayitlar = @{}
+  $loadError = $false
   if (Test-Path -LiteralPath $script:EkFirmaPath) {
     try {
       $raw = Get-Content -LiteralPath $script:EkFirmaPath -Raw -Encoding UTF8 -ErrorAction Stop
@@ -91,19 +96,26 @@ function Load-EkFirmaMap {
         $obj = $raw | ConvertFrom-Json -ErrorAction Stop
         foreach ($p in $obj.PSObject.Properties) {
           $key = [string]$p.Name
-          $map[$key] = [string]$p.Value.Firma
-          # "Aktif" alanı yoksa firma aktif sayılır (eski dosyalarla uyumlu)
-          if ($p.Value.PSObject.Properties.Name -contains 'Aktif') {
-            if (-not [bool]$p.Value.Aktif) { $pasif[$key] = $true }
+          $record = $p.Value
+          if ($null -eq $record) { continue }
+          $kayitlar[$key] = $record
+          if ($record.PSObject.Properties.Name -contains 'Firma') { $map[$key] = [string]$record.Firma }
+          else { $map[$key] = '' }
+          # Aktif/Pasif kullanıcı tarafından belirlenmeye devam eder.
+          if ($record.PSObject.Properties.Name -contains 'Aktif') {
+            if (-not [bool]$record.Aktif) { $pasif[$key] = $true }
           }
         }
       }
     } catch {
+      $loadError = $true
       Write-Warning "⚠️ Firma listesi okunamadı: $($_.Exception.Message)"
     }
   }
+  $script:EkFirmaLoadError = $loadError
   $script:EkFirmaMap = $map
   $script:EkFirmaPasif = $pasif
+  $script:EkFirmaKayitlari = $kayitlar
 }
 
 function Get-EkFirmaSummaryText {
@@ -115,18 +127,242 @@ function Get-EkFirmaSummaryText {
 
 function Save-EkFirmaMap {
   try {
+    if ($script:EkFirmaLoadError) { throw 'Mevcut müşteri JSON dosyası okunamadığı için üzerine yazma engellendi. Önce dosyayı düzeltin veya yedeğini kontrol edin.' }
     $out = [ordered]@{}
     foreach ($k in ($script:EkFirmaMap.Keys | Sort-Object)) {
-      $out[$k] = [ordered]@{ Firma = $script:EkFirmaMap[$k]; Aktif = (-not $script:EkFirmaPasif.ContainsKey($k)) }
+      $record = [ordered]@{}
+      # Mevcut JSON kaydındaki diğer alanları aynen taşı; yalnızca yönetilen alanları güncelle.
+      if ($script:EkFirmaKayitlari.ContainsKey($k) -and $null -ne $script:EkFirmaKayitlari[$k]) {
+        foreach ($prop in $script:EkFirmaKayitlari[$k].PSObject.Properties) {
+          $record[$prop.Name] = $prop.Value
+        }
+      }
+      $record['Firma'] = $script:EkFirmaMap[$k]
+      $record['Aktif'] = (-not $script:EkFirmaPasif.ContainsKey($k))
+      if (-not $record.Contains('SorumlulukDonemleri')) { $record['SorumlulukDonemleri'] = @() }
+      $out[$k] = $record
     }
     $json = '{}'
-    if ($out.Count -gt 0) { $json = $out | ConvertTo-Json -Depth 3 }
-    [System.IO.File]::WriteAllText($script:EkFirmaPath, $json, (New-Object System.Text.UTF8Encoding($true)))
+    if ($out.Count -gt 0) { $json = $out | ConvertTo-Json -Depth 10 }
+    $parent = Split-Path -Parent $script:EkFirmaPath
+    if (-not (Test-Path -LiteralPath $parent)) { [void](New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop) }
+    $needsSchemaBackup = $false
+    foreach ($existingKey in $script:EkFirmaKayitlari.Keys) {
+      $existingRecord = $script:EkFirmaKayitlari[$existingKey]
+      if ($null -eq $existingRecord -or -not ($existingRecord.PSObject.Properties.Name -contains 'SorumlulukDonemleri')) {
+        $needsSchemaBackup = $true
+        break
+      }
+    }
+    if ($needsSchemaBackup -and (-not $script:EkFirmaBackupCreated) -and (Test-Path -LiteralPath $script:EkFirmaPath -PathType Leaf)) {
+      $backupPath = $script:EkFirmaPath + '.yedek-' + (Get-Date).ToString('yyyyMMdd_HHmmss_fff')
+      Copy-Item -LiteralPath $script:EkFirmaPath -Destination $backupPath -ErrorAction Stop
+      $script:EkFirmaBackupCreated = $true
+    }
+    if (Get-Command Write-AtomicText -ErrorAction SilentlyContinue) {
+      Write-AtomicText -Path $script:EkFirmaPath -Text $json
+    } else {
+      [System.IO.File]::WriteAllText($script:EkFirmaPath, $json, (New-Object System.Text.UTF8Encoding($true)))
+    }
+    $script:EkFirmaBackupCreated = $true
+    # Kaydedilen yeni yapıyı yeniden yükle; bellek ve disk aynı kaynağı kullansın.
+    Load-EkFirmaMap
     return $true
   } catch {
     Write-Warning "🚫 Firma listesi kaydedilemedi: $($_.Exception.Message)"
     Load-EkFirmaMap
     return $false
+  }
+}
+
+function Get-EkFirmaDonemleri {
+  param([string]$Vkn)
+  $result = New-Object System.Collections.Generic.List[PSObject]
+  if (-not $script:EkFirmaKayitlari.ContainsKey($Vkn)) { return @() }
+  $record = $script:EkFirmaKayitlari[$Vkn]
+  if ($null -eq $record -or -not ($record.PSObject.Properties.Name -contains 'SorumlulukDonemleri')) { return @() }
+  foreach ($item in @($record.SorumlulukDonemleri)) {
+    if ($null -eq $item) { continue }
+    $startValue = ''; $endValue = ''
+    if ($item.PSObject.Properties.Name -contains 'Baslangic') { $startValue = [string]$item.Baslangic }
+    if ($item.PSObject.Properties.Name -contains 'Bitis') { $endValue = [string]$item.Bitis }
+    $result.Add([PSCustomObject]@{ Baslangic = $startValue; Bitis = $endValue })
+  }
+  return $result.ToArray()
+}
+
+# Müşteri kartındaki bütün sorumluluk dönemlerini rapor öncesinde doğrula.
+# Hatalı/çakışan kayıt varsa rapor üretilmez; kullanıcı kaydı düzeltmelidir.
+function Get-EkFirmaDonemHatalari {
+  param([string]$Vkn)
+  $errors = New-Object System.Collections.Generic.List[string]
+  $periods = @(Get-EkFirmaDonemleri -Vkn $Vkn)
+  $valid = New-Object System.Collections.Generic.List[PSObject]
+  $previousStart = 0
+
+  for ($i = 0; $i -lt $periods.Count; $i++) {
+    $period = $periods[$i]
+    $startText = [string]$period.Baslangic
+    $endText = [string]$period.Bitis
+    $label = ('{0}. dönem ({1} - {2})' -f ($i + 1), $(if ($startText) { $startText } else { '(başlangıç boş)' }), $(if ($endText) { $endText } else { 'Devam ediyor' }))
+
+    if (-not (Test-EkDonemMetni -Value $startText)) {
+      $errors.Add("$label`: geçersiz veya eksik başlangıç dönemi.")
+      continue
+    }
+    if (-not (Test-EkDonemMetni -Value $endText -AllowEmpty)) {
+      $errors.Add("$label`: geçersiz bitiş dönemi.")
+      continue
+    }
+
+    $startNumber = ConvertTo-EkPeriodNumber $startText
+    $endNumber = if ([string]::IsNullOrWhiteSpace($endText)) { 999999 } else { ConvertTo-EkPeriodNumber $endText }
+    if ($endNumber -lt $startNumber) {
+      $errors.Add("$label`: bitiş dönemi başlangıç döneminden önce.")
+      continue
+    }
+    if ($previousStart -gt 0 -and $startNumber -lt $previousStart) {
+      $errors.Add("$label`: sorumluluk dönemleri başlangıç tarihine göre sıralı değil.")
+    }
+    $previousStart = $startNumber
+    $valid.Add([PSCustomObject]@{ Index = ($i + 1); Start = $startNumber; End = $endNumber; Text = $label })
+  }
+
+  # Bütün çiftleri karşılaştır: iç içe geçmiş veya sırası bozuk çakışmalar da yakalansın.
+  for ($i = 0; $i -lt $valid.Count; $i++) {
+    for ($j = $i + 1; $j -lt $valid.Count; $j++) {
+      $a = $valid[$i]; $b = $valid[$j]
+      if ($a.Start -le $b.End -and $b.Start -le $a.End) {
+        $errors.Add("ÇAKIŞMA: $($a.Text) ile $($b.Text) dönemleri birbiriyle çakışıyor.")
+      }
+    }
+  }
+  return $errors.ToArray()
+}
+
+function Get-EkTumDonemHatalari {
+  $allErrors = New-Object System.Collections.Generic.List[string]
+  foreach ($vkn in ($script:EkFirmaKayitlari.Keys | Sort-Object)) {
+    $firma = $script:EkFirmaMap[$vkn]
+    foreach ($message in @(Get-EkFirmaDonemHatalari -Vkn ([string]$vkn))) {
+      $allErrors.Add("VKN $vkn | $firma | $message")
+    }
+  }
+  return $allErrors.ToArray()
+}
+
+function Test-EkDonemMetni {
+  param([string]$Value, [switch]$AllowEmpty)
+  if ([string]::IsNullOrWhiteSpace($Value)) { return [bool]$AllowEmpty }
+  if ($Value -notmatch '^(?<y>\d{4})/(?<m>0[1-9]|1[0-2])$') { return $false }
+  $year = [int]$Matches.y
+  return ($year -ge 1900 -and $year -le 2100)
+}
+
+function ConvertTo-EkPeriodNumber {
+  param([string]$Value)
+  if (-not (Test-EkDonemMetni -Value $Value)) { return 0 }
+  return ([int]$Value.Substring(0,4) * 100 + [int]$Value.Substring(5,2))
+}
+
+function Test-EkDonemCakisma {
+  param([array]$Existing, [string]$Start, [string]$End)
+  $newStart = ConvertTo-EkPeriodNumber $Start
+  $newEnd = if ([string]::IsNullOrWhiteSpace($End)) { 999999 } else { ConvertTo-EkPeriodNumber $End }
+  foreach ($period in $Existing) {
+    $oldStart = ConvertTo-EkPeriodNumber ([string]$period.Baslangic)
+    if ($oldStart -le 0) { continue }
+    $oldEnd = if ([string]::IsNullOrWhiteSpace([string]$period.Bitis)) { 999999 } else { ConvertTo-EkPeriodNumber ([string]$period.Bitis) }
+    if ($newStart -le $oldEnd -and $oldStart -le $newEnd) { return $true }
+  }
+  return $false
+}
+
+function Show-EkFirmaDonemMenu {
+  param([string]$Vkn)
+  while ($true) {
+    Clear-EkScreen
+    Write-Host '📅 Büro Sorumluluk Dönemleri' -ForegroundColor Yellow
+    Write-Host ('-' * 72) -ForegroundColor DarkGray
+    Write-Host "$($script:EkFirmaMap[$Vkn])  |  $Vkn"
+    $periods = @(Get-EkFirmaDonemleri -Vkn $Vkn | Sort-Object { ConvertTo-EkPeriodNumber $_.Baslangic })
+    if ($periods.Count -eq 0) { Write-Host 'Henüz sorumluluk dönemi tanımlanmamış.' -ForegroundColor DarkYellow }
+    else {
+      for ($i = 0; $i -lt $periods.Count; $i++) {
+        $endText = if ([string]::IsNullOrWhiteSpace($periods[$i].Bitis)) { 'Devam ediyor' } else { $periods[$i].Bitis }
+        Write-Host (('{0,2}. {1} - {2}' -f ($i + 1), $periods[$i].Baslangic, $endText))
+      }
+    }
+    Write-Host ''
+    Write-Host '  1. Sorumluluk dönemi ekle'
+    Write-Host '  2. Sorumluluk dönemi sil'
+    Write-Host '  3. Sorumluluk bitişini düzenle'
+    Write-Host '  Q. Geri dön'
+    $choice = (Read-Host 'Seçiminiz').Trim().ToUpperInvariant()
+    if ($choice -eq 'Q') { return }
+    if ($choice -eq '1') {
+      $startPeriod = (Read-Host 'Sorumluluk Başlangıç (YYYY/AA)').Trim()
+      $endPeriod = (Read-Host 'Sorumluluk Bitiş (YYYY/AA; devam ediyorsa boş)').Trim()
+      if (-not (Test-EkDonemMetni -Value $startPeriod)) {
+        Write-Warning 'Geçersiz başlangıç. YYYY/AA biçiminde ve 01-12 ay aralığında girin.'
+      } elseif (-not (Test-EkDonemMetni -Value $endPeriod -AllowEmpty)) {
+        Write-Warning 'Geçersiz bitiş. YYYY/AA biçiminde girin veya boş bırakın.'
+      } elseif ($endPeriod -and (ConvertTo-EkPeriodNumber $endPeriod) -lt (ConvertTo-EkPeriodNumber $startPeriod)) {
+        Write-Warning 'Sorumluluk Bitiş, Sorumluluk Başlangıç döneminden önce olamaz.'
+      } elseif (Test-EkDonemCakisma -Existing $periods -Start $startPeriod -End $endPeriod) {
+        Write-Warning 'Bu dönem mevcut sorumluluk dönemlerinden biriyle çakışıyor.'
+      } else {
+        $updated = @($periods) + @([PSCustomObject]@{ Baslangic = $startPeriod; Bitis = $endPeriod })
+        $updated = @($updated | Sort-Object { ConvertTo-EkPeriodNumber $_.Baslangic })
+        $script:EkFirmaKayitlari[$Vkn] | Add-Member -NotePropertyName SorumlulukDonemleri -NotePropertyValue $updated -Force
+        if (Save-EkFirmaMap) { Write-Host 'Sorumluluk dönemi kaydedildi.' -ForegroundColor Green }
+      }
+      Wait-EkKey
+      continue
+    }
+    if ($choice -eq '2') {
+      if ($periods.Count -eq 0) { Write-Warning 'Silinecek dönem yok.'; Wait-EkKey; continue }
+      $indexText = (Read-Host 'Silinecek dönem sıra numarası').Trim()
+      $index = 0
+      if ([int]::TryParse($indexText, [ref]$index) -and $index -ge 1 -and $index -le $periods.Count) {
+        $updated = @()
+        for ($i = 0; $i -lt $periods.Count; $i++) { if ($i -ne ($index - 1)) { $updated += $periods[$i] } }
+        $script:EkFirmaKayitlari[$Vkn] | Add-Member -NotePropertyName SorumlulukDonemleri -NotePropertyValue $updated -Force
+        if (Save-EkFirmaMap) { Write-Host 'Sorumluluk dönemi silindi.' -ForegroundColor Green }
+      } else { Write-Warning 'Geçersiz sıra numarası.' }
+      Wait-EkKey
+      continue
+    }
+    if ($choice -eq '3') {
+      if ($periods.Count -eq 0) { Write-Warning 'Düzenlenecek dönem yok.'; Wait-EkKey; continue }
+      $indexText = (Read-Host 'Bitişi düzenlenecek dönem sıra numarası').Trim()
+      $index = 0
+      if ([int]::TryParse($indexText, [ref]$index) -and $index -ge 1 -and $index -le $periods.Count) {
+        $newEnd = (Read-Host 'Yeni Sorumluluk Bitiş (YYYY/AA; devam ediyorsa boş)').Trim()
+        $selected = $periods[$index - 1]
+        $otherPeriods = @()
+        for ($i = 0; $i -lt $periods.Count; $i++) { if ($i -ne ($index - 1)) { $otherPeriods += $periods[$i] } }
+        if (-not (Test-EkDonemMetni -Value $newEnd -AllowEmpty)) {
+          Write-Warning 'Geçersiz bitiş. YYYY/AA biçiminde girin veya boş bırakın.'
+        } elseif ($newEnd -and (ConvertTo-EkPeriodNumber $newEnd) -lt (ConvertTo-EkPeriodNumber $selected.Baslangic)) {
+          Write-Warning 'Sorumluluk Bitiş, Sorumluluk Başlangıç döneminden önce olamaz.'
+        } elseif (Test-EkDonemCakisma -Existing $otherPeriods -Start $selected.Baslangic -End $newEnd) {
+          Write-Warning 'Bu bitiş, başka bir sorumluluk dönemiyle çakışmaya neden oluyor.'
+        } else {
+          $updated = @()
+          for ($i = 0; $i -lt $periods.Count; $i++) {
+            if ($i -eq ($index - 1)) { $updated += [PSCustomObject]@{ Baslangic = $selected.Baslangic; Bitis = $newEnd } }
+            else { $updated += $periods[$i] }
+          }
+          $script:EkFirmaKayitlari[$Vkn] | Add-Member -NotePropertyName SorumlulukDonemleri -NotePropertyValue $updated -Force
+          if (Save-EkFirmaMap) { Write-Host 'Sorumluluk bitişi güncellendi.' -ForegroundColor Green }
+        }
+      } else { Write-Warning 'Geçersiz sıra numarası.' }
+      Wait-EkKey
+      continue
+    }
+    Write-Warning 'Geçersiz seçim.'
+    Wait-EkKey
   }
 }
 
@@ -144,6 +380,7 @@ function Show-EkFirmaMenu {
     Write-Host '  2. ➕  Ekle / Güncelle'
     Write-Host '  3. 🗑️  Sil'
     Write-Host '  4. 🔄  Aktif / Pasif Değiştir'
+    Write-Host '  5. 📅  Sorumluluk Dönemleri'
     Write-Host '  Q  ↩️  Geri Dön'
     Write-Host ''
     Write-Host ('-' * 72) -ForegroundColor DarkGray
@@ -198,6 +435,7 @@ function Show-EkFirmaMenu {
           if ($onay.ToUpper() -eq 'E') {
             $script:EkFirmaMap.Remove($vkn)
             $script:EkFirmaPasif.Remove($vkn)
+            $script:EkFirmaKayitlari.Remove($vkn)
             if (Save-EkFirmaMap) { Write-Host '✅ Silindi.' -ForegroundColor Green }
           } else {
             Write-Host 'İptal edildi.' -ForegroundColor DarkYellow
@@ -222,6 +460,11 @@ function Show-EkFirmaMenu {
           Write-Warning '⚠️ Bu VKN listede yok. Önce 2) ile ekleyin.'
         }
         Wait-EkKey
+      }
+      '5' {
+        $vkn = (Read-Host 'Sorumluluk dönemleri yönetilecek VKN / TC No').Trim()
+        if ($script:EkFirmaMap.ContainsKey($vkn)) { Show-EkFirmaDonemMenu -Vkn $vkn }
+        else { Write-Warning 'Bu VKN listede yok. Önce firma kaydını oluşturun.'; Wait-EkKey }
       }
       'Q' { return }
       default {
@@ -327,8 +570,12 @@ function Get-EkMonthInfo {
       $nameIssues.Add([PSCustomObject]@{ FileYear = $fileYear; FileMonth = $fileMonth; Text = "Karşılık gelen ZIP yok: $($f.BaseName).zip" })
     }
     if ($fileVkn -ne $ExpectedVkn) { $fileIssues.Add("dosya VKN/TC $fileVkn, klasör $ExpectedVkn") }
-    if ($ParentYear -and $fileYear -ne $ParentYear) { $fileIssues.Add("dosya yılı $fileYear, klasör yılı $ParentYear") }
-    if ($ParentMonth -and $fileMonth -ne ('{0:D2}' -f [int]$ParentMonth)) { $fileIssues.Add("dosya ayı $fileMonth, klasör ayı $('{0:D2}' -f [int]$ParentMonth)") }
+    $folderYm = ''
+    if ($ParentYear -and $ParentMonth) { $folderYm = ('{0}/{1:D2}' -f [int]$ParentYear, [int]$ParentMonth) }
+    $fileYmText = ('{0}/{1}' -f $fileYear, $fileMonth)
+    if (($ParentYear -and $fileYear -ne $ParentYear) -or ($ParentMonth -and $fileMonth -ne ('{0:D2}' -f [int]$ParentMonth))) {
+      $fileIssues.Add("Klasör/dosya dönemi uyuşmazlığı: klasör $folderYm, dosya dönemi $fileYmText")
+    }
     $tip = $m.Groups['tip'].Value.ToUpperInvariant()
     if ($m.Groups['gib'].Success -and $tip -notin @('YB','KB')) { $fileIssues.Add('GIB öneki yalnızca YB/KB beratlarında geçerli') }
     if ($fileIssues.Count -gt 0) {
@@ -355,9 +602,19 @@ function Get-EkMonthInfo {
       $nameIssues.Add([PSCustomObject]@{ FileYear = $ParentYear; FileMonth = $ParentMonth; Text = "Tanınmayan ZIP dosya adı: $($zip.Name)" })
       continue
     }
+    $zipVkn = $m.Groups['vkn'].Value
+    $zipYm = $m.Groups['ym'].Value
+    $zipYear = $zipYm.Substring(0, 4)
+    $zipMonth = $zipYm.Substring(4, 2)
+    $zipPeriodMismatch = ($ParentYear -and $zipYear -ne $ParentYear) -or ($ParentMonth -and $zipMonth -ne ('{0:D2}' -f [int]$ParentMonth))
+    if ($zipPeriodMismatch) {
+      $folderYm = if ($ParentYear -and $ParentMonth) { '{0}/{1:D2}' -f [int]$ParentYear, [int]$ParentMonth } else { "$ParentYear/$ParentMonth" }
+      $nameIssues.Add([PSCustomObject]@{ FileYear = $zipYear; FileMonth = $zipMonth; Text = "Klasör/dosya dönemi uyuşmazlığı: klasör $folderYm, ZIP dosyası dönemi $zipYear/$zipMonth ($($zip.Name))" })
+    }
+    if ($zipVkn -ne $ExpectedVkn) {
+      $nameIssues.Add([PSCustomObject]@{ FileYear = $zipYear; FileMonth = $zipMonth; Text = "Dosya VKN/TC uyuşmazlığı: ZIP $($zip.Name), beklenen VKN/TC $ExpectedVkn, bulunan $zipVkn" })
+    }
     if (-not $xmlBases.ContainsKey($zip.BaseName)) {
-      $zipYear = $m.Groups['ym'].Value.Substring(0, 4)
-      $zipMonth = $m.Groups['ym'].Value.Substring(4, 2)
       $nameIssues.Add([PSCustomObject]@{ FileYear = $zipYear; FileMonth = $zipMonth; Text = "ZIP var ancak karşılık gelen XML yok: $($zip.Name)" })
     }
   }
@@ -388,17 +645,60 @@ function Get-EkSetNotes {
 # --------------------------------------------
 # 📋 Tüm müşteri / ay satırlarını üret (filtreler uygulanır)
 # --------------------------------------------
+function Get-EkResponsibilityStatus {
+  param([string]$Vkn, [string]$Year, [string]$Month)
+  $periods = @(Get-EkFirmaDonemleri -Vkn $Vkn)
+  if ($periods.Count -eq 0) { return 'Sorumluluk tespit edilmedi' }
+  if ($Year -notmatch '^\d{4}$' -or $Month -notmatch '^(0[1-9]|1[0-2])$') {
+    return 'Dönem belirlenemedi'
+  }
+  $target = ([int]$Year * 100 + [int]$Month)
+  $valid = @()
+  foreach ($period in $periods) {
+    $start = ConvertTo-EkPeriodNumber ([string]$period.Baslangic)
+    $end = if ([string]::IsNullOrWhiteSpace([string]$period.Bitis)) { 999999 } else { ConvertTo-EkPeriodNumber ([string]$period.Bitis) }
+    if ($start -le 0 -or $end -lt $start) { return 'Sorumluluk bilgisi hatalı' }
+    $valid += [PSCustomObject]@{ Start = $start; End = $end }
+    if ($target -ge $start -and $target -le $end) { return 'Sorumluluk içi' }
+  }
+  $firstStart = ($valid | Measure-Object -Property Start -Minimum).Minimum
+  if ($target -lt $firstStart) { return 'Sorumluluk öncesi' }
+  return 'Sorumluluk dışı'
+}
+
+function Test-EkFuturePeriod {
+  param([string]$Year, [string]$Month)
+  if ($Year -notmatch '^\d{4}$' -or $Month -notmatch '^(0[1-9]|1[0-2])$') { return $false }
+  $now = Get-Date
+  return (([int]$Year * 100 + [int]$Month) -gt ($now.Year * 100 + $now.Month))
+}
+
 function Get-EkRows {
   param([string]$Root, [string]$YearFilter, [array]$MonthFilter)
+
+  if ([string]::IsNullOrWhiteSpace($YearFilter)) {
+    throw 'Yıl seçimi zorunludur. Tümü/Tümü arşiv sorgusu kapatılmıştır.'
+  }
 
   $rows = New-Object System.Collections.Generic.List[PSObject]
   $script:EkReadErrors = @()
   if ([string]::IsNullOrEmpty($Root) -or -not (Test-Path -LiteralPath $Root -PathType Container)) { return @() }
+  if ($YearFilter) {
+    if ([int]$YearFilter -gt (Get-Date).Year) { throw 'Gelecek yıl için e-Defter taraması başlatılamaz.' }
+    foreach ($selectedMonth in $MonthFilter) {
+      if (Test-EkFuturePeriod -Year $YearFilter -Month ([string]$selectedMonth)) { throw "Gelecek dönem için e-Defter taraması başlatılamaz: $YearFilter/$selectedMonth" }
+    }
+  }
 
+  $rootReadErrorCount = $script:EkReadErrors.Count
   $vknDirs = @(Get-EkChildItems -Path $Root -Directory |
     Where-Object { $_.Name -match '^\d{10,11}$' } | Sort-Object Name)
+  $rootListFailed = ($script:EkReadErrors.Count -gt $rootReadErrorCount)
+  if ($rootListFailed) { throw "E-Defter ana klasörü listelenemedi; tarama güvenilir şekilde yapılamaz. $($script:EkReadErrors[-1].Message)" }
+  $seenVkn = @{}
 
   foreach ($v in $vknDirs) {
+    $seenVkn[$v.Name] = $true
     $vkn = $v.Name
     $firma = $script:EkNoName
     if ($script:EkFirmaMap.ContainsKey($vkn) -and -not [string]::IsNullOrWhiteSpace($script:EkFirmaMap[$vkn])) { $firma = $script:EkFirmaMap[$vkn] }
@@ -415,6 +715,7 @@ function Get-EkRows {
       $pm = [regex]::Match($p.Name, '^(?<sd>\d{2})\.(?<sm>\d{2})\.(?<sy>\d{4})-(?<ed>\d{2})\.(?<em>\d{2})\.(?<ey>\d{4})$')
       if (-not $pm.Success) {
         $foundYear = [regex]::Match($p.Name, '\d{4}').Value
+        if (-not $YearFilter -and $foundYear -match '^\d{4}$' -and [int]$foundYear -gt (Get-Date).Year) { continue }
         if (-not $YearFilter -or $foundYear -eq $YearFilter) {
           $rows.Add([PSCustomObject]@{
             VKN = $vkn; Firma = $firma; Year = $foundYear; Month = ''; VknPath = $v.FullName
@@ -428,6 +729,7 @@ function Get-EkRows {
       }
       $periodYear = $pm.Groups['sy'].Value
       $periodEndYear = $pm.Groups['ey'].Value
+      if (-not $YearFilter -and [int]$periodYear -gt (Get-Date).Year) { continue }
       if ($YearFilter -and ([int]$YearFilter -lt [int]$periodYear -or [int]$YearFilter -gt [int]$periodEndYear)) { continue }
       $monthListErrorCount = $script:EkReadErrors.Count
       $allMonthDirs = @(Get-EkChildItems -Path $p.FullName -Directory | Sort-Object Name)
@@ -453,7 +755,9 @@ function Get-EkRows {
         })
       }
       $monthDirs = @($allMonthDirs | Where-Object {
-        $_.Name -match '^(0[1-9]|1[0-2])$' -and ($MonthFilter.Count -eq 0 -or $MonthFilter -contains $_.Name)
+        $validMonth = $_.Name -match '^(0[1-9]|1[0-2])$' -and ($MonthFilter.Count -eq 0 -or $MonthFilter -contains $_.Name)
+        $notFuture = -not (Test-EkFuturePeriod -Year $periodYear -Month $_.Name)
+        $validMonth -and $notFuture
       })
 
       foreach ($md in $monthDirs) {
@@ -490,6 +794,8 @@ function Get-EkRows {
           $month = '{0:D2}' -f [int]$md.Name
           $year = $periodYear
         }
+        # Klasör filtresinden bağımsız olarak dosya adından çözülen gerçek dönem de geleceğe gidemez.
+        if (Test-EkFuturePeriod -Year $year -Month $month) { continue }
         if ($YearFilter -ne '' -and $year -ne $YearFilter) { continue }
         if ($MonthFilter.Count -gt 0 -and ($MonthFilter -notcontains $month)) { continue }
 
@@ -549,12 +855,69 @@ function Get-EkRows {
       } else {
         $bosDurum = 'Pasif/Boş'; $bosAcik = 'Pasif firma: filtrelenen döneme ait e-defter yok'
       }
+      if ($YearFilter) {
+        $fallbackMonths = @()
+        if ($MonthFilter.Count -gt 0) { $fallbackMonths = @($MonthFilter) }
+        else {
+          $lastMonth = 12
+          if ([int]$YearFilter -eq (Get-Date).Year) { $lastMonth = (Get-Date).Month }
+          for ($m = 1; $m -le $lastMonth; $m++) { $fallbackMonths += ('{0:D2}' -f $m) }
+        }
+        foreach ($fallbackMonth in $fallbackMonths) {
+          if (Test-EkFuturePeriod -Year $YearFilter -Month $fallbackMonth) { continue }
+          $rows.Add([PSCustomObject]@{
+            VKN = $vkn; Firma = $firma; Year = $YearFilter; Month = $fallbackMonth
+            VknPath = $v.FullName; PeriodName = ''; PeriodPath = ''; MonthPath = ''
+            YParca = 0; YBerat = 0; YGib = 0; KParca = 0; KBerat = 0; KGib = 0
+            Donem = "$YearFilter-$fallbackMonth"; Aktif = $aktif; Bos = $true
+            Durum = $bosDurum; Aciklama = $bosAcik
+          })
+        }
+      } else {
+        $rows.Add([PSCustomObject]@{
+          VKN = $vkn; Firma = $firma; Year = ''; Month = ''
+          VknPath = $v.FullName; PeriodName = ''; PeriodPath = ''; MonthPath = ''
+          YParca = 0; YBerat = 0; YGib = 0; KParca = 0; KBerat = 0; KGib = 0
+          Donem = '-'; Aktif = $aktif; Bos = $true
+          Durum = $bosDurum; Aciklama = $bosAcik
+        })
+      }
+    }
+  }
+
+  # Müşteri kartında kayıtlı olup kaynak VKN klasörü bulunmayan firmaları da rapora dahil et.
+  foreach ($registeredVkn in ($script:EkFirmaMap.Keys | Sort-Object)) {
+    if ($rootListFailed) { break }
+    if ($seenVkn.ContainsKey($registeredVkn)) { continue }
+    $aktif = -not $script:EkFirmaPasif.ContainsKey($registeredVkn)
+    $firma = $script:EkFirmaMap[$registeredVkn]
+    $missingPeriods = @()
+    if ($YearFilter) {
+      if ($MonthFilter.Count -gt 0) { $missingPeriods = @($MonthFilter) }
+      else {
+        $lastMonth = 12
+        if ([int]$YearFilter -eq (Get-Date).Year) { $lastMonth = (Get-Date).Month }
+        for ($m = 1; $m -le $lastMonth; $m++) { $missingPeriods += ('{0:D2}' -f $m) }
+      }
+    }
+    if ($missingPeriods.Count -gt 0) {
+      foreach ($missingMonth in $missingPeriods) {
+        if (Test-EkFuturePeriod -Year $YearFilter -Month $missingMonth) { continue }
+        $rows.Add([PSCustomObject]@{
+          VKN = $registeredVkn; Firma = $firma; Year = $YearFilter; Month = $missingMonth
+          VknPath = ''; PeriodName = ''; PeriodPath = ''; MonthPath = ''
+          YParca = 0; YBerat = 0; YGib = 0; KParca = 0; KBerat = 0; KGib = 0
+          Donem = "$YearFilter-$missingMonth"; Aktif = $aktif; Bos = $true
+          Durum = 'Boş'; Aciklama = 'Müşteri kartında kayıtlı; kaynak VKN klasörü bulunamadı'
+        })
+      }
+    } else {
       $rows.Add([PSCustomObject]@{
-        VKN = $vkn; Firma = $firma; Year = $YearFilter; Month = ''
-        VknPath = $v.FullName; PeriodName = ''; PeriodPath = ''; MonthPath = ''
+        VKN = $registeredVkn; Firma = $firma; Year = ''; Month = ''
+        VknPath = ''; PeriodName = ''; PeriodPath = ''; MonthPath = ''
         YParca = 0; YBerat = 0; YGib = 0; KParca = 0; KBerat = 0; KGib = 0
         Donem = '-'; Aktif = $aktif; Bos = $true
-        Durum = $bosDurum; Aciklama = $bosAcik
+        Durum = 'Boş'; Aciklama = 'Müşteri kartında kayıtlı; kaynak VKN klasörü bulunamadı'
       })
     }
   }
@@ -605,6 +968,68 @@ function Get-EkRows {
       })
     }
   }
+  # Rapor dönemleri dosya/klasör varlığından bağımsızdır:
+  # Önce sorgunun kapsadığı ayları belirle, ardından her kayıtlı/kaynak
+  # VKN için eksik müşteri-ay satırlarını tamamla.
+  if ($YearFilter) {
+    $reportMonths = @()
+    if ($MonthFilter.Count -gt 0) {
+      $reportMonths = @($MonthFilter | ForEach-Object { '{0:D2}' -f [int]$_ } | Sort-Object -Unique)
+    } else {
+      $lastReportMonth = 12
+      if ([int]$YearFilter -eq (Get-Date).Year) { $lastReportMonth = (Get-Date).Month }
+      for ($monthNumber = 1; $monthNumber -le $lastReportMonth; $monthNumber++) {
+        $reportMonths += ('{0:D2}' -f $monthNumber)
+      }
+    }
+
+    $allReportVkns = @{}
+    foreach ($registeredVkn in $script:EkFirmaMap.Keys) {
+      $allReportVkns[[string]$registeredVkn] = $true
+    }
+    foreach ($sourceVkn in $vknDirs) {
+      $allReportVkns[[string]$sourceVkn.Name] = $true
+    }
+
+    foreach ($reportVkn in ($allReportVkns.Keys | Sort-Object)) {
+      $reportName = $script:EkNoName
+      if ($script:EkFirmaMap.ContainsKey($reportVkn) -and
+          -not [string]::IsNullOrWhiteSpace([string]$script:EkFirmaMap[$reportVkn])) {
+        $reportName = $script:EkFirmaMap[$reportVkn]
+      }
+      $reportActive = -not $script:EkFirmaPasif.ContainsKey($reportVkn)
+
+      foreach ($reportMonth in $reportMonths) {
+        if (Test-EkFuturePeriod -Year $YearFilter -Month $reportMonth) { continue }
+
+        $alreadyExists = $false
+        foreach ($existingRow in $rows) {
+          if ([string]$existingRow.VKN -eq [string]$reportVkn -and
+              [string]$existingRow.Year -eq [string]$YearFilter -and
+              [string]$existingRow.Month -eq [string]$reportMonth) {
+            $alreadyExists = $true
+            break
+          }
+        }
+        if ($alreadyExists) { continue }
+
+        $missingStatus = if ($reportActive) { 'Aktif/Boş' } else { 'Pasif/Boş' }
+        $missingDescription = if ($reportActive) {
+          'Seçilen aya ait klasör veya e-defter bulunamadı'
+        } else {
+          'Pasif firma: seçilen aya ait e-defter yok'
+        }
+        $rows.Add([PSCustomObject]@{
+          VKN = $reportVkn; Firma = $reportName; Year = $YearFilter; Month = $reportMonth
+          VknPath = ''; PeriodName = ''; PeriodPath = ''; MonthPath = ''
+          YParca = 0; YBerat = 0; YGib = 0; KParca = 0; KBerat = 0; KGib = 0
+          Donem = "$YearFilter-$reportMonth"; Aktif = $reportActive; Bos = $true
+          Durum = $missingStatus; Aciklama = $missingDescription
+        })
+      }
+    }
+  }
+
   return $rows.ToArray()
 }
 
@@ -623,7 +1048,7 @@ function Merge-EkRows {
     $details = @($items | ForEach-Object { $_.Aciklama } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
     $detailText = $details -join '; '
     $hasUnclassifiableXml = @($structureIssues | Where-Object {
-      $_.Aciklama -match 'Tanınmayan XML|dosya VKN/TC|dosya yılı|dosya ayı|XML yok|GIB öneki'
+      $_.Aciklama -match 'Tanınmayan XML|dosya VKN/TC|dosya yılı|dosya ayı|Klasör/dosya dönemi uyuşmazlığı|XML yok|GIB öneki'
     }).Count -gt 0
 
     if ($readErrors.Count -gt 0) {
@@ -643,6 +1068,7 @@ function Merge-EkRows {
     }
 
     $musteriDurumu = if ($base.Aktif -eq $false) { 'Pasif' } else { 'Aktif' }
+    $sorumlulukDurumu = Get-EkResponsibilityStatus -Vkn ([string]$base.VKN) -Year ([string]$base.Year) -Month ([string]$base.Month)
     if ($sonuc -eq 'Aktif/Boş' -or $sonuc -eq 'Pasif/Boş') { $sonuc = "$musteriDurumu/Boş" }
     else { $sonuc = "$musteriDurumu/$sonuc" }
 
@@ -652,6 +1078,7 @@ function Merge-EkRows {
       YParca = $base.YParca; YBerat = $base.YBerat; YGib = $base.YGib
       KParca = $base.KParca; KBerat = $base.KBerat; KGib = $base.KGib
       Donem = $base.Donem; Aktif = $base.Aktif; Bos = ($dataRows.Count -eq 0)
+      SorumlulukDurumu = $sorumlulukDurumu
       SayimDurum = $sayim; DosyaDurum = $dosya; Sonuc = $sonuc; Durum = $sonuc; Aciklama = $detailText
     })
   }
@@ -757,7 +1184,20 @@ function Get-EkTotals {
     $sagK = (@($countRows | Where-Object { $_.KParca -le 0 -or $_.KParca -ne $_.KBerat -or $_.KParca -ne $_.KGib }).Count -eq 0)
   }
 
+  $responsibilityInside = @($Rows | Where-Object { $_.SorumlulukDurumu -eq 'Sorumluluk içi' }).Count
+  $responsibilityOutside = @($Rows | Where-Object { $_.SorumlulukDurumu -eq 'Sorumluluk dışı' }).Count
+  $responsibilityBefore = @($Rows | Where-Object { $_.SorumlulukDurumu -eq 'Sorumluluk öncesi' }).Count
+  $responsibilityUnknown = @($Rows | Where-Object { $_.SorumlulukDurumu -eq 'Sorumluluk tespit edilmedi' }).Count
+  $responsibilityError = @($Rows | Where-Object { $_.SorumlulukDurumu -eq 'Sorumluluk bilgisi hatalı' }).Count
+  $responsibilityPeriodUnknown = @($Rows | Where-Object { $_.SorumlulukDurumu -eq 'Dönem belirlenemedi' }).Count
+  $responsibilityInsideMissing = @($Rows | Where-Object { $_.SorumlulukDurumu -eq 'Sorumluluk içi' -and ($_.Sonuc -match '/Eksik$|/Kontrol sorunu$|/Boş$') }).Count
+  $folderFilePeriodMismatch = @($Rows | Where-Object { $_.Aciklama -match 'Klasör/dosya dönemi uyuşmazlığı' }).Count
+
   return [PSCustomObject]@{
+    SorumlulukIci = $responsibilityInside; SorumlulukDisi = $responsibilityOutside
+    SorumlulukOncesi = $responsibilityBefore; SorumlulukTespitEdilmedi = $responsibilityUnknown
+    SorumlulukHatali = $responsibilityError; SorumlulukDonemBelirlenemedi = $responsibilityPeriodUnknown; SorumlulukIciSorunlu = $responsibilityInsideMissing
+    KlasorDosyaDonemUyusmazligi = $folderFilePeriodMismatch
     RaporSatiri = $Rows.Count
     Tamam = $tamam; Eksik = $eksik; Kontrol = $kontrol
     AktifTamamSatir = $aktifTamamSatir; AktifEksikSatir = $aktifEksikSatir; AktifKontrolSatir = $aktifKontrolSatir; AktifBosSatir = $aktifBosSatir
@@ -893,7 +1333,7 @@ function Write-EkSummary {
   param($Tot)
   $t = $Tot
 
-  Write-Host 'SONUÇ DAĞILIMI' -ForegroundColor Yellow
+  Write-Host 'MÜŞTERİ DURUMUNA GÖRE DOSYA SONUÇ DAĞILIMI' -ForegroundColor Yellow
   Write-Host '  Benzersiz müşteri ve müşteri-ay satırı sayıları (müşteriler farklı aylarda birden çok duruma girebilir).' -ForegroundColor DarkGray
   Write-Host ('  ' + (Format-EkHeaderCell 'Sonuç' 30) + ' │ ' + (Format-EkHeaderCell 'Benzersiz müşteri' 16) + ' │ ' + (Format-EkHeaderCell 'Müşteri-ay satırı' 18)) -ForegroundColor Cyan
   Write-EkOutcomeSummaryRow 'Aktif/Tamam' $t.AktifTamam $t.AktifTamamSatir Green
@@ -919,6 +1359,10 @@ function Write-EkSummary {
   Write-Host ('{0,16}' -f '—') -NoNewline; Write-Host ' │ ' -NoNewline
   Write-EkCountCell $t.RaporSatiri 18 White
   Write-Host ''
+  Write-Host 'SORUMLULUK DAĞILIMI' -ForegroundColor Yellow
+  Write-Host ('  Sorumluluk içi: {0} | Sorumluluk dışı: {1} | Sorumluluk öncesi: {2} | Tespit edilmedi: {3} | Dönem belirlenemedi: {4} | Hatalı kayıt: {5}' -f $t.SorumlulukIci, $t.SorumlulukDisi, $t.SorumlulukOncesi, $t.SorumlulukTespitEdilmedi, $t.SorumlulukDonemBelirlenemedi, $t.SorumlulukHatali)
+  Write-Host ('  Sorumluluk içindeki eksik/boş/kontrol sorunlu satır: {0}' -f $t.SorumlulukIciSorunlu) -ForegroundColor $(if ($t.SorumlulukIciSorunlu -gt 0) { 'Red' } else { 'Green' })
+  Write-Host ('  Klasör/dosya dönemi uyuşmazlığı: {0}' -f $t.KlasorDosyaDonemUyusmazligi) -ForegroundColor $(if ($t.KlasorDosyaDonemUyusmazligi -gt 0) { 'Red' } else { 'Green' })
   Write-Host ''
 
   Write-Host 'DEFTER SAĞLAMASI (müşteri-ay satırları)' -ForegroundColor Yellow
@@ -933,6 +1377,7 @@ function Write-EkSummary {
   Write-EkResultCell $t.AktifSagK; Write-Host ' │ ' -NoNewline
   Write-EkResultCell $t.PasifSagY; Write-Host ' │ ' -NoNewline
   Write-EkResultCell $t.PasifSagK; Write-Host ''
+  Write-Host '  Not: Aktif/Pasif sonuç dağılımı müşteri kartındaki durumu gösterir; sorumluluk değerlendirmesi ayrıdır.' -ForegroundColor DarkGray
   Write-Host '  Not: Bir müşterinin birden çok parçası olabilir, bu yüzden parça sayısı' -ForegroundColor DarkGray
   Write-Host '  müşteri sayısına eşit olmak zorunda değildir. Sağlama: Parça = Berat = GİB.' -ForegroundColor DarkGray
   Write-Host ''
@@ -947,13 +1392,15 @@ function Write-EkReportTable {
   $sayimW = 'Sayım'.Length
   $dosyaW = 'Dosya/Klasör'.Length
   $sonucW = 'Sonuç'.Length
+  $sorumlulukW = 'Sorumluluk'.Length
   foreach ($r in $Rows) {
     if ([string]$r.SayimDurum -and ([string]$r.SayimDurum).Length -gt $sayimW) { $sayimW = ([string]$r.SayimDurum).Length }
     if ([string]$r.DosyaDurum -and ([string]$r.DosyaDurum).Length -gt $dosyaW) { $dosyaW = ([string]$r.DosyaDurum).Length }
     if ([string]$r.Sonuc -and ([string]$r.Sonuc).Length -gt $sonucW) { $sonucW = ([string]$r.Sonuc).Length }
+    if ([string]$r.SorumlulukDurumu -and ([string]$r.SorumlulukDurumu).Length -gt $sorumlulukW) { $sorumlulukW = ([string]$r.SorumlulukDurumu).Length }
   }
-  $sayimW++; $dosyaW++; $sonucW++
-  $tailFmt = '{0,-' + $sayimW + '} │ {1,-' + $dosyaW + '} │ {2,-' + $sonucW + '} │ {3}'
+  $sayimW++; $dosyaW++; $sonucW++; $sorumlulukW++
+  $tailFmt = '{0,-' + $sayimW + '} │ {1,-' + $dosyaW + '} │ {2,-' + $sorumlulukW + '} │ {3,-' + $sonucW + '} │ {4}'
   $sayimFmt = '{0,-' + $sayimW + '}'
   $dosyaFmt = '{0,-' + $dosyaW + '}'
   $sonucFmt = '{0,-' + $sonucW + '}'
@@ -972,7 +1419,7 @@ function Write-EkReportTable {
   $idxK = $hdr.IndexOf('Parça', $idxY + 1, [System.StringComparison]::Ordinal)
   $grpLine = ((' ' * $idxY) + 'YEVMİYE DEFTERİ').PadRight($idxK) + 'KEBİR DEFTERİ'
   Write-Host $grpLine -ForegroundColor Cyan
-  $headerLine = $hdr + ($tailFmt -f 'Sayım', 'Dosya/Klasör', 'Sonuç', 'Açıklama')
+  $headerLine = $hdr + ($tailFmt -f 'Sayım', 'Dosya/Klasör', 'Sorumluluk', 'Sonuç', 'Açıklama')
   Write-Host $headerLine -ForegroundColor Cyan
   $rule = '─' * $headerLine.Length
   Write-Host $rule
@@ -986,6 +1433,8 @@ function Write-EkReportTable {
     Write-Host ' │ ' -NoNewline
     Write-Host ($dosyaFmt -f $r.DosyaDurum) -NoNewline -ForegroundColor (Get-EkAuditStatusColor $r.DosyaDurum)
     Write-Host ' │ ' -NoNewline
+    Write-Host ($r.SorumlulukDurumu.PadRight($sorumlulukW)) -NoNewline -ForegroundColor $(if ($r.SorumlulukDurumu -eq 'Sorumluluk içi') { 'Green' } elseif ($r.SorumlulukDurumu -eq 'Sorumluluk tespit edilmedi' -or $r.SorumlulukDurumu -eq 'Sorumluluk bilgisi hatalı') { 'Yellow' } else { 'DarkGray' })
+    Write-Host ' │ ' -NoNewline
     if ($r.Sonuc -match '/Tamam$') { Write-Host ($sonucFmt -f $r.Sonuc) -NoNewline -ForegroundColor Green }
     elseif ($r.Sonuc -match '/Eksik$|/Kontrol sorunu$') { Write-Host ($sonucFmt -f $r.Sonuc) -NoNewline -ForegroundColor Red }
     elseif ($r.Sonuc -eq 'Aktif/Boş') { Write-Host ($sonucFmt -f $r.Sonuc) -NoNewline -ForegroundColor Magenta }
@@ -997,7 +1446,7 @@ function Write-EkReportTable {
 
   Write-Host $rule
   Write-Host ($L.Fmt -f 'TOPLAM', '', "$($tot.RaporSatiri) satır", $tot.YParca, $tot.YBerat, $tot.YGib, $tot.KParca, $tot.KBerat, $tot.KGib) -NoNewline -ForegroundColor White
-  Write-Host ($tailFmt -f '', '', '', 'Sonuç dağılımı alt özette') -ForegroundColor White
+  Write-Host ($tailFmt -f '', '', '', '', 'Sonuç dağılımı alt özette') -ForegroundColor White
   Write-Host ''
   Write-EkSummary -Tot $tot
 }
@@ -1062,7 +1511,7 @@ function Export-EkReportHtml {
 
     [void]$sb.AppendLine('<table><thead>')
     [void]$sb.AppendLine('<tr><th rowspan="2">VKN / TC</th><th rowspan="2">Firma</th><th rowspan="2">Dönem</th>' +
-      '<th colspan="3">Yevmiye Defteri</th><th colspan="3">Kebir Defteri</th><th rowspan="2">Sayım</th><th rowspan="2">Dosya/Klasör</th><th rowspan="2">Sonuç</th><th rowspan="2">Açıklama</th></tr>')
+      '<th colspan="3">Yevmiye Defteri</th><th colspan="3">Kebir Defteri</th><th rowspan="2">Sayım</th><th rowspan="2">Dosya/Klasör</th><th rowspan="2">Sorumluluk</th><th rowspan="2">Sonuç</th><th rowspan="2">Açıklama</th></tr>')
     [void]$sb.AppendLine('<tr><th>Parça Sayısı</th><th>Berat Sayısı</th><th>GİB Onaylı Berat Sayısı</th>' +
       '<th>Parça Sayısı</th><th>Berat Sayısı</th><th>GİB Onaylı Berat Sayısı</th></tr>')
     [void]$sb.AppendLine('</thead><tbody>')
@@ -1077,18 +1526,19 @@ function Export-EkReportHtml {
         '<td class="n">' + $c[0] + '</td><td class="n">' + $c[1] + '</td><td class="n">' + $c[2] + '</td>' +
         '<td class="n">' + $c[3] + '</td><td class="n">' + $c[4] + '</td><td class="n">' + $c[5] + '</td>' +
         '<td class="c ' + $sayimCls + '">' + (& $enc $r.SayimDurum) + '</td><td class="c ' + $dosyaCls + '">' + (& $enc $r.DosyaDurum) + '</td>' +
+        '<td class="c">' + (& $enc $r.SorumlulukDurumu) + '</td>' +
         '<td class="c ' + $cls + '">' + (& $enc $r.Sonuc) + '</td><td class="acik">' + (& $enc $r.Aciklama) + '</td></tr>')
     }
     [void]$sb.AppendLine('</tbody><tfoot>')
     [void]$sb.AppendLine('<tr><td colspan="3">TOPLAM (' + $tot.RaporSatiri + ' müşteri-ay satırı)</td>' +
       '<td class="n">' + $tot.YParca + '</td><td class="n">' + $tot.YBerat + '</td><td class="n">' + $tot.YGib + '</td>' +
       '<td class="n">' + $tot.KParca + '</td><td class="n">' + $tot.KBerat + '</td><td class="n">' + $tot.KGib + '</td>' +
-      '<td class="c" colspan="4">Sonuç dağılımı alt özette</td></tr>')
+      '<td class="c" colspan="5">Sonuç dağılımı alt özette</td></tr>')
     [void]$sb.AppendLine('</tfoot></table>')
 
     # Alt özet: müşteri dağılımı, ay dağılımı, defter sağlaması
     [void]$sb.AppendLine('<div class="sums">')
-    [void]$sb.AppendLine('<table><caption>Sonuç Dağılımı</caption>' +
+    [void]$sb.AppendLine('<table><caption>Müşteri Durumuna Göre Dosya Sonuç Dağılımı</caption>' +
       '<tr><th>Sonuç</th><th>Benzersiz müşteri</th><th>Müşteri-ay satırı</th></tr>' +
       '<tr><td class="ok">Aktif/Tamam</td><td class="n">' + (& $okCountHtml $tot.AktifTamam) + '</td><td class="n">' + (& $okCountHtml $tot.AktifTamamSatir) + '</td></tr>' +
       '<tr><td class="bad">Aktif/Eksik</td><td class="n">' + (& $badCountHtml $tot.AktifEksik) + '</td><td class="n">' + (& $badCountHtml $tot.AktifEksikSatir) + '</td></tr>' +
@@ -1112,8 +1562,18 @@ function Export-EkReportHtml {
       '<tr><td>Berat - Parça farkı</td><td class="n">' + (& $fark ($tot.AktifYBerat - $tot.AktifYParca)) + '</td><td class="n">' + (& $fark ($tot.AktifKBerat - $tot.AktifKParca)) + '</td><td class="n">' + (& $fark ($tot.PasifYBerat - $tot.PasifYParca)) + '</td><td class="n">' + (& $fark ($tot.PasifKBerat - $tot.PasifKParca)) + '</td></tr>' +
       '<tr><td>GİB - Parça farkı</td><td class="n">' + (& $fark ($tot.AktifYGib - $tot.AktifYParca)) + '</td><td class="n">' + (& $fark ($tot.AktifKGib - $tot.AktifKParca)) + '</td><td class="n">' + (& $fark ($tot.PasifYGib - $tot.PasifYParca)) + '</td><td class="n">' + (& $fark ($tot.PasifKGib - $tot.PasifKParca)) + '</td></tr>' +
       '<tr><td><b>Sağlama</b></td><td class="c">' + (& $okTxt $tot.AktifSagY) + '</td><td class="c">' + (& $okTxt $tot.AktifSagK) + '</td><td class="c">' + (& $okTxt $tot.PasifSagY) + '</td><td class="c">' + (& $okTxt $tot.PasifSagK) + '</td></tr></table>')
+    [void]$sb.AppendLine('<table><caption>Sorumluluk Dağılımı</caption>' +
+      '<tr><th>Durum</th><th>Müşteri-ay satırı</th></tr>' +
+      '<tr><td>Sorumluluk içi</td><td class="n">' + $tot.SorumlulukIci + '</td></tr>' +
+      '<tr><td>Sorumluluk dışı</td><td class="n">' + $tot.SorumlulukDisi + '</td></tr>' +
+      '<tr><td>Sorumluluk öncesi</td><td class="n">' + $tot.SorumlulukOncesi + '</td></tr>' +
+      '<tr><td>Sorumluluk tespit edilmedi</td><td class="n">' + $tot.SorumlulukTespitEdilmedi + '</td></tr>' +
+      '<tr><td>Dönem belirlenemedi</td><td class="n">' + $tot.SorumlulukDonemBelirlenemedi + '</td></tr>' +
+      '<tr><td>Sorumluluk bilgisi hatalı</td><td class="n">' + $tot.SorumlulukHatali + '</td></tr>' +
+      '<tr><td><b>Sorumluluk içi eksik/boş/kontrol sorunlu</b></td><td class="n bad">' + $tot.SorumlulukIciSorunlu + '</td></tr>' +
+      '<tr><td><b>Klasör/dosya dönemi uyuşmazlığı</b></td><td class="n bad">' + $tot.KlasorDosyaDonemUyusmazligi + '</td></tr></table>')
     [void]$sb.AppendLine('</div>')
-    [void]$sb.AppendLine('<div class="note">Not: Benzersiz müşteri sayıları farklı aylardaki sonuçlar nedeniyle örtüşebilir. Müşteri-ay satırı sonuçları toplanarak rapor satırı sayısıyla sağlanır. Bir müşterinin birden çok parçası olabilir; defter sağlaması satır bazındadır.</div>')
+    [void]$sb.AppendLine('<div class="note">Not: Aktif/Pasif sonuç dağılımı müşteri kartındaki durumu gösterir; büro sorumluluğu ayrı değerlendirilir. Sorumluluk dışı eksiklikler sorumluluk içi sorunlu satır sayısına dahil edilmez. Benzersiz müşteri sayıları farklı aylardaki sonuçlar nedeniyle örtüşebilir. Müşteri-ay satırı sonuçları toplanarak rapor satırı sayısıyla sağlanır. Bir müşterinin birden çok parçası olabilir; defter sağlaması satır bazındadır.</div>')
     [void]$sb.AppendLine('</body></html>')
 
     if (-not (Test-Path -LiteralPath $script:EkReportDir)) {
@@ -1130,14 +1590,20 @@ function Export-EkReportHtml {
 }
 
 # --------------------------------------------
-# 🎛️ Rapor sorgusu: yıl ve ay filtreleri (boş = tümü)
+# 🎛️ Rapor sorgusu: yıl zorunlu; ay boş bırakılırsa seçilen yılın tüm geçerli ayları
 # --------------------------------------------
 function Read-EkYearFilter {
   while ($true) {
-    $in = (Read-Host 'Yıl (örn: 2025, boş = tümü)').Trim()
-    if ($in -eq '') { return '' }
-    if ($in -match '^\d{4}$' -and [int]$in -ge 1900 -and [int]$in -le 2100) { return $in }
-    Write-Warning '⚠️ Geçersiz yıl. 4 haneli bir yıl girin veya boş bırakın.'
+    $in = (Read-Host 'Yıl (örn: 2025; zorunlu)').Trim()
+    if ($in -eq '') {
+      Write-Warning '⚠️ Yıl boş bırakılamaz. Tümü/Tümü arşiv sorgusu kapatılmıştır.'
+      continue
+    }
+    if ($in -match '^\d{4}$' -and [int]$in -ge 1900 -and [int]$in -le 2100) {
+      if ([int]$in -gt (Get-Date).Year) { Write-Warning '⚠️ Gelecek yıl sorgulanamaz.'; continue }
+      return $in
+    }
+    Write-Warning '⚠️ Geçersiz yıl. 1900-2100 arasında 4 haneli bir yıl girin.'
   }
 }
 
@@ -1155,7 +1621,13 @@ function Read-EkMonthFilter {
         $gecerli = $false
       }
     }
-    if ($gecerli -and $aylar.Count -gt 0) { return @($aylar | Sort-Object -Unique) }
+    if ($gecerli -and $aylar.Count -gt 0) {
+      if ($script:EkYearFilter -and [int]$script:EkYearFilter -eq (Get-Date).Year) {
+        $futureMonths = @($aylar | Where-Object { [int]$_ -gt (Get-Date).Month })
+        if ($futureMonths.Count -gt 0) { Write-Warning ('⚠️ Gelecek ay sorgulanamaz: ' + ($futureMonths -join ', ')); continue }
+      }
+      return @($aylar | Sort-Object -Unique)
+    }
     Write-Warning '⚠️ Geçersiz ay. 1-12 arası sayı girin (birden fazlası virgülle) veya boş bırakın.'
   }
 }
@@ -1206,6 +1678,12 @@ function Get-EkStructureConflicts {
 }
 
 function Start-EkReport {
+  if ($script:EkFirmaLoadError) {
+    Write-Host 'Müşteri kayıt dosyası okunamadığı için rapor oluşturulmadı.' -ForegroundColor Red
+    Write-Host 'JSON dosyasını ve varsa yedeğini kontrol edip yeniden deneyin.' -ForegroundColor Yellow
+    Wait-EkKey
+    return
+  }
   if ([string]::IsNullOrEmpty($script:EkRoot) -or -not (Test-Path -LiteralPath $script:EkRoot -PathType Container)) {
     Write-Warning '🚫 E-Defter ana klasörü tanımlı değil veya bulunamıyor. Ayarlar menüsünden tanımlayın.'
     Wait-EkKey
@@ -1220,7 +1698,18 @@ function Start-EkReport {
     Write-Host ''
     $script:EkYearFilter  = Read-EkYearFilter
     $script:EkMonthFilter = @(Read-EkMonthFilter)
+    $futureSelection = @($script:EkMonthFilter | Where-Object { $script:EkYearFilter -and (Test-EkFuturePeriod -Year $script:EkYearFilter -Month $_) })
+    if ($futureSelection.Count -gt 0) { Write-Warning 'Gelecek dönem sorgusu engellendi.'; Wait-EkKey; continue }
     Write-Host ''
+
+    $responsibilityErrors = @(Get-EkTumDonemHatalari)
+    if ($responsibilityErrors.Count -gt 0) {
+      Write-Host 'SORUMLULUK DÖNEMİ KAYITLARINDA HATA VAR. RAPOR OLUŞTURULMADI.' -ForegroundColor Red
+      foreach ($errorText in $responsibilityErrors) { Write-Host "  $errorText" -ForegroundColor Red }
+      Write-Host 'Müşteri kartlarındaki sorumluluk dönemlerini düzeltip yeniden sorgulayın.' -ForegroundColor Yellow
+      Wait-EkKey
+      return
+    }
 
     $conflicts = @(Get-EkStructureConflicts -Root $script:EkRoot -YearFilter $script:EkYearFilter -MonthFilter @($script:EkMonthFilter))
     if ($conflicts.Count -gt 0) {
@@ -1231,7 +1720,14 @@ function Start-EkReport {
       return
     }
 
-    Update-EkRows
+    try {
+      Update-EkRows
+    } catch {
+      Write-Host 'TARAMA BAŞLATILAMADI / TAMAMLANAMADI.' -ForegroundColor Red
+      Write-Host $_.Exception.Message -ForegroundColor Yellow
+      Wait-EkKey
+      return
+    }
     $next = Show-EkReport
     if ($next -ne 'N') { return }
   }
