@@ -1,0 +1,15 @@
+﻿M-FILES Toolkit v1.5.3
+Tarih: 14.12.2026
+
+[YENİ ÖZELLİKLER]
+- E-Defter Kontrol modülüne büro sorumluluk dönemi yönetimi eklendi.
+- Müşteriler için birden fazla sorumluluk dönemi tanımlanabilir hale getirildi.
+- Sorumluluk başlangıç ve bitiş dönemleri müşteri kayıtlarına eklendi.
+
+[İYİLEŞTİRMELER]
+- Raporlarda sorumluluk öncesi, sorumluluk içi ve sorumluluk dışı dönemler birbirinden ayrıldı.
+- Müşterinin aktif/pasif durumu ile büronun sorumluluk durumu birbirinden bağımsız hale getirildi.
+- Eksik e-Defter dosyalarının değerlendirilmesi büro sorumluluk dönemleri dikkate alınarak iyileştirildi.
+- Müşteri kayıtları ve sorumluluk dönemleri için doğrulama kontrolleri geliştirildi.
+- Gelecek dönem sorgulamaları engellendi.
+- Yıl seçimi zorunlu hale getirilerek tüm arşivi kapsayan belirsiz sorgulama önlendi.
